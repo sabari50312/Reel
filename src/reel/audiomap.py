@@ -48,6 +48,10 @@ except ImportError:  # pragma: no cover - only if audioop leaves the stdlib
 def _import_av():
     """Import PyAV, putting its bundled FFmpeg DLLs on the search path first.
 
+    Called on the first sound-map request, from the decoding thread, never at
+    module import: PyAV pulls in the whole FFmpeg DLL set (x264/x265 included),
+    and loading that before the window painted was most of Reel's cold start.
+
     PyAV ships those DLLs in `av.libs` beside the package, and its `__init__`
     registers that folder - but a frozen build never runs that code, so the
     import failed silently there and every film showed "no sound map". Both
@@ -139,9 +143,24 @@ def _stat_of(path: str) -> str:
     return f"{info.st_size}:{int(info.st_mtime)}"
 
 
-av = _import_av()
-if av is None:
-    _log(f"map: PyAV unavailable ({_av_error})")
+_av_module = None
+_av_tried = False
+_av_lock = threading.Lock()
+
+
+def _load_av():
+    """PyAV, imported once on first use; None when it cannot load."""
+    global _av_module, _av_tried
+    with _av_lock:
+        if not _av_tried:
+            _av_tried = True
+            started = time.perf_counter()
+            _av_module = _import_av()
+            if _av_module is None:
+                _log(f"map: PyAV unavailable ({_av_error})")
+            else:
+                _log(f"map: PyAV loaded in {(time.perf_counter() - started) * 1000:.0f} ms")
+        return _av_module
 
 
 def _rms(fragment: bytes) -> float:
@@ -207,6 +226,7 @@ def _analyze_with_av(
     tick,
 ) -> list[int] | None:
     """Decode the stream as fast as the CPU allows and measure each bucket."""
+    av = _load_av()
     if av is None:  # pragma: no cover - dependency is declared
         return None
     try:

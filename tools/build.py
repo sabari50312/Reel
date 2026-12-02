@@ -3,7 +3,9 @@
 Nuitka produces `dist/Reel/Reel.exe` plus the Python/Qt dependency folder; this
 script then makes that folder self-contained:
 
-  1. copies libVLC and the plugins it actually loads into `vlc/`,
+  1. copies libVLC and the plugins it actually loads into `vlc/`, and writes
+     their plugins cache (`plugins.dat`) so libVLC does not open every plugin
+     DLL on each launch,
   2. prunes the encoder DLLs PyAV ships (Reel only decodes audio for the sound
      map, and those encoders are also the GPL parts of the bundle),
   3. copies the licence texts the bundle has to carry (Reel's own, plus the
@@ -19,7 +21,9 @@ Nothing here is imported by the app.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
+import struct
 import subprocess
 import sys
 import tomllib
@@ -110,7 +114,40 @@ def copy_vlc() -> int:
         shutil.copytree(folder, plugins_target / folder.name, dirs_exist_ok=True)
         copied += sum(p.stat().st_size for p in (plugins_target / folder.name).rglob("*") if p.is_file())
     print(f"  vlc: {copied / 1e6:.0f} MB from {source}")
+    build_plugin_cache(source, plugins_target)
     return copied
+
+
+def build_plugin_cache(source: Path, plugins: Path) -> None:
+    """Write `plugins.dat` for the bundled plugins.
+
+    Without it libVLC loads all ~370 plugin DLLs at every start to read their
+    metadata: measured 2.4 s cold on the packaged build, against ~150 ms with a
+    cache. The VLC installer runs this same tool on its own folder, but a copied
+    plugins folder has no cache.
+
+    libVLC keeps a cache entry only while the plugin's size and mtime match
+    exactly. A zip stores times at 2-second precision, so every plugin's mtime
+    is rounded down to an even second first; `zip_folder` then stores them in
+    UTC as well, so unzipping in another timezone keeps them too.
+    """
+    tool = source / "vlc-cache-gen.exe"
+    if not tool.is_file():
+        print(f"! {tool.name} not found in {source}: no plugin cache, VLC will start slower")
+        return
+    for dll in plugins.rglob("*.dll"):
+        info = dll.stat()
+        even = int(info.st_mtime) & ~1
+        if info.st_mtime != even:
+            os.utime(dll, (info.st_atime, even))
+    stale = plugins / "plugins.dat"
+    if stale.exists():
+        stale.unlink()
+    subprocess.run([str(tool), str(plugins)], check=True)
+    if not stale.is_file():
+        print(f"! {tool.name} ran but wrote no plugins.dat")
+        return
+    print(f"  vlc: plugins.dat {stale.stat().st_size / 1e3:.0f} KB")
 
 
 def copy_licences() -> None:
@@ -131,6 +168,21 @@ def write_marker() -> None:
     (TARGET / "reel.portable").write_text("portable\n", encoding="utf-8")
 
 
+def _zip_entry(path: Path) -> zipfile.ZipInfo:
+    """A zip entry that also carries its mtime in UTC.
+
+    The classic zip timestamp is local time, so a zip unpacked in another
+    timezone (or across a DST change) shifts every mtime - and libVLC then
+    treats its whole plugins cache as stale. The "UT" extra field (0x5455)
+    stores the exact Unix time; extractors that know it use it.
+    """
+    info = zipfile.ZipInfo.from_file(path, path.relative_to(DIST))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    mtime = int(path.stat().st_mtime)
+    info.extra = struct.pack("<HHBl", 0x5455, 5, 1, mtime)
+    return info
+
+
 def zip_folder() -> Path:
     archive = DIST / f"Reel-{VERSION}-win64.zip"
     if archive.exists():
@@ -138,7 +190,8 @@ def zip_folder() -> Path:
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=7) as bundle:
         for path in sorted(TARGET.rglob("*")):
             if path.is_file():
-                bundle.write(path, path.relative_to(DIST))
+                with path.open("rb") as handle:
+                    bundle.writestr(_zip_entry(path), handle.read(), compresslevel=7)
     print(f"  zip: {archive.name} {archive.stat().st_size / 1e6:.0f} MB")
     return archive
 

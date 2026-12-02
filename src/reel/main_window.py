@@ -63,6 +63,9 @@ MIN_SIZE = (480, 270)
 
 VOLUME_STEP = 5
 WHEEL_NOTCH = 120  # Windows sends 120 units per wheel notch
+# The settings sidebar is built this long after the first paint, off the
+# launch path but before a user is likely to reach for it.
+_PANEL_WARM_MS = 1500
 
 SPEEDS: tuple[tuple[float, str], ...] = (
     (0.5, "0.5x"),
@@ -232,12 +235,12 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._drop_filter: DropFileFilter | None = None
         self._files_was_open = False
-        self.panel = SettingsPanel(self.settings, self, self.engine)
-        self.panel.visibility_changed.connect(self._on_settings_visibility)
-        self.panel.search_requested.connect(self.action_subtitle_search)
-        self.panel.load_subtitle_requested.connect(self.action_open_subtitle)
-        self.panel.menu_requested.connect(self._show_menu)
-        self.panel.seek_requested.connect(self.engine.seek_ms)
+        # Built on first use (or on idle shortly after the first paint), not here:
+        # it is hidden at launch and was over half of MainWindow's build time.
+        # Until it exists, the state it mirrors is kept on this window and handed
+        # over in _ensure_panel().
+        self.panel: SettingsPanel | None = None
+        self._map_note = ""
         self._search_window: SubtitleSearch | None = None
         self._subtitle_fallback: tuple[str, str] | None = None
         self._audio_levels: list[int] | None = None
@@ -321,7 +324,8 @@ class MainWindow(QMainWindow):
         # The subtitle file currently in use. A reload (subtitle appearance,
         # :sub-file re-open) has to re-attach it, or the subtitles silently vanish.
         self._subtitle_path: str | None = None
-        self.panel.set_sync_source(None, [], 0)
+        if self.panel is not None:
+            self.panel.set_sync_source(None, [], 0)
         self._at_end = False
         self.surface.set_empty_text(EMPTY_HINT)
         mode = str(self.settings.get("files.resume"))
@@ -381,10 +385,13 @@ class MainWindow(QMainWindow):
             self.controls.set_analysis(None)
             self.controls.set_audio_map(levels)
             self._audio_levels = levels
-            self.panel.sync_strip.set_levels(levels)
+            if self.panel is not None:
+                self.panel.sync_strip.set_levels(levels)
 
     def _on_map_summary(self, path: str, text: str) -> None:
-        self.panel.set_map_note(text)
+        self._map_note = text
+        if self.panel is not None:
+            self.panel.set_map_note(text)
 
     def _on_analysing(self, path: str, fraction: float) -> None:
         # A negative fraction means "gave up" (no audio track, bad file, cancel).
@@ -395,7 +402,8 @@ class MainWindow(QMainWindow):
         if self._map_request_is_current(path) and isinstance(levels, list):
             self.controls.set_audio_map(levels)
             self._audio_levels = levels
-            self.panel.sync_strip.set_levels(levels)
+            if self.panel is not None:
+                self.panel.sync_strip.set_levels(levels)
 
     def _remember_position(self) -> None:
         """Store "where was I" for whatever is loaded right now."""
@@ -509,8 +517,9 @@ class MainWindow(QMainWindow):
     def _on_opened(self, duration_ms: int, has_video: bool) -> None:  # noqa: ARG002
         self._at_end = False
         self.controls.set_loaded(True)
-        self.panel.refresh_tracks()
-        self.panel.set_sync_source(self._audio_levels, self._sub_cues, duration_ms)
+        if self.panel is not None:
+            self.panel.refresh_tracks()
+            self.panel.set_sync_source(self._audio_levels, self._sub_cues, duration_ms)
         # Tracks appear a moment after the input opens.
         QTimer.singleShot(700, self._restore_style_after_open)
         if has_video:
@@ -651,7 +660,7 @@ class MainWindow(QMainWindow):
     def action_exit_fullscreen(self) -> None:
         # Esc means "back out of whatever is open", in the order a user expects:
         # the panel is a surface over the video, fullscreen is the window.
-        if self.panel.is_open():
+        if self._panel_open():
             self.panel.close_panel()
             return
         if self.isFullScreen():
@@ -681,9 +690,10 @@ class MainWindow(QMainWindow):
 
     def action_search_settings(self) -> None:
         """Ctrl+F opens the panel if needed, then its search field."""
-        if not self.panel.is_open():
-            self.panel.open_tab("settings")
-        self.panel.open_search()
+        panel = self._ensure_panel()
+        if not panel.is_open():
+            panel.open_tab(TAB_SETTINGS)
+        panel.open_search()
 
     def action_quit(self) -> None:
         self.close()
@@ -696,13 +706,39 @@ class MainWindow(QMainWindow):
         key router ignores anything typed here (it filters by window), so editing
         a binding cannot fire a player action.
         """
-        self.panel.toggle_tab(TAB_SETTINGS)
+        self._ensure_panel().toggle_tab(TAB_SETTINGS)
 
     def _open_audio_tab(self) -> None:
-        self.panel.toggle_tab(TAB_AUDIO)
+        self._ensure_panel().toggle_tab(TAB_AUDIO)
 
     def _open_subtitles_tab(self) -> None:
-        self.panel.toggle_tab(TAB_SUBTITLES)
+        self._ensure_panel().toggle_tab(TAB_SUBTITLES)
+
+    def _panel_open(self) -> bool:
+        return self.panel is not None and self.panel.is_open()
+
+    def _ensure_panel(self) -> SettingsPanel:
+        """The settings sidebar, built the first time anything needs it."""
+        if self.panel is not None:
+            return self.panel
+        panel = SettingsPanel(self.settings, self, self.engine)
+        panel.visibility_changed.connect(self._on_settings_visibility)
+        panel.search_requested.connect(self.action_subtitle_search)
+        panel.load_subtitle_requested.connect(self.action_open_subtitle)
+        panel.menu_requested.connect(self._show_menu)
+        panel.seek_requested.connect(self.engine.seek_ms)
+        # Hand over what it missed while it did not exist.
+        duration = self.engine.duration_ms() if self.engine.has_media() else 0
+        panel.set_sync_source(self._audio_levels, self._sub_cues, max(0, duration))
+        if self._map_note:
+            panel.set_map_note(self._map_note)
+        self.panel = panel
+        return panel
+
+    def _warm_panel(self) -> None:
+        """Build the sidebar while idle, so the first click on it is instant."""
+        if self.panel is None and not self._closing:
+            self._ensure_panel()
 
     def _show_subtitle_search(self) -> None:
         """Online subtitle search for whatever is playing."""
@@ -779,7 +815,7 @@ class MainWindow(QMainWindow):
         fractions of a notch. Ignored entirely while the settings window is up,
         so a stray scroll cannot change the volume behind the dialog.
         """
-        if self.panel.is_open():
+        if self._panel_open():
             return
         if self._search_window is not None and self._search_window.isVisible():
             return
@@ -838,7 +874,8 @@ class MainWindow(QMainWindow):
             return
         milliseconds = max(-600_000, min(600_000, int(milliseconds)))
         self.engine.set_audio_delay(milliseconds)
-        self.panel.refresh_timing()
+        if self.panel is not None:
+            self.panel.refresh_timing()
         self.overlay.wake()
         self.feedback.show_text(f"Audio delay {milliseconds:+d} ms")
 
@@ -852,7 +889,8 @@ class MainWindow(QMainWindow):
         # Positive delays the subtitles (libVLC's own sign), so show that number.
         milliseconds = max(-600_000, min(600_000, int(milliseconds)))
         self.engine.set_subtitle_delay(milliseconds)
-        self.panel.refresh_timing()
+        if self.panel is not None:
+            self.panel.refresh_timing()
         self.overlay.wake()
         self.feedback.show_text(f"Subtitle delay {milliseconds:+d} ms")
 
@@ -1108,7 +1146,7 @@ class MainWindow(QMainWindow):
 
     def _chrome_dialogs_open(self) -> bool:
         return (
-            self.panel.is_open()
+            self._panel_open()
             or self.files.is_open()
             or (self._search_window is not None and self._search_window.isVisible())
         )
@@ -1164,7 +1202,8 @@ class MainWindow(QMainWindow):
     def _load_cues(self, path: str) -> None:
         """Cue timings for the sync strip come from the file, not from libVLC."""
         self._sub_cues = parse_cues(path)
-        self.panel.sync_strip.set_cues(self._sub_cues)
+        if self.panel is not None:
+            self.panel.sync_strip.set_cues(self._sub_cues)
 
     def _on_subtitle_attached(self, attached: bool) -> None:
         fallback, self._subtitle_fallback = self._subtitle_fallback, None
@@ -1204,6 +1243,8 @@ class MainWindow(QMainWindow):
             if not self._media_path:
                 # Nothing loaded: land on the browser instead of an empty picture.
                 self.files.open_at(str(self.settings.get("files.last_dir") or "") or None)
+            # After the window is on screen and the first file has had its turn.
+            QTimer.singleShot(_PANEL_WARM_MS, self._warm_panel)
         if self._media_path:
             path, self._media_path = self._media_path, None
             QTimer.singleShot(0, lambda: self.open_file(path))
